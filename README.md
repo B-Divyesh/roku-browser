@@ -224,6 +224,13 @@ caption settings. While watching, ✱ offers *Subtitles* on or off, *Watch from 
 *Start at a time…* (type minutes, or minutes:seconds). **Back** returns to the page, paused where
 you stopped. If a video stays in the page, ✱ → *Play video on TV* does the same by hand.
 
+Some films are damaged where the site keeps them: stretches of the file that are only zeros. A
+browser's player glitches over those for a moment, but a straight copy can't get past them, so
+when the copy stops early the laptop carries on from that very second by re-encoding the rest
+(on the GPU when there is one, about nine times faster than real time). The TV plays straight
+through, and the subtitles stay in time. A dropped connection is picked up the same way. If the
+TV's player does give up on a video, pressing play in the page always tries again.
+
 **Dubs.** Some film sites (the current 123Movies copies, MovieBox and others built on the same
 catalogue) keep each dubbed version of a film as a separate film, and their web pages give no
 way to reach it. The browser adds an *Audio* row under such a player, listing the original and

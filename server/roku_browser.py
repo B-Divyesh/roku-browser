@@ -218,7 +218,17 @@ DUBS_JS = r"""(() => {
       try { lang = languages && v.lanCode ? languages.of(v.lanCode) : ''; } catch (e) {}
       return lang && lang !== v.lanCode ? lang + ' (original)' : 'Original';
     }
-    return String(v.lanName || v.lanCode || '?').replace(/\s*dub(bed)?$/i, '');
+    const label = String(v.lanName || v.lanCode || '?').replace(/\s*dub(bed)?$/i, '');
+    // Some come as bare codes ("esla", "ptbr"): named properly where the browser knows them.
+    if (/^[a-z]{2,5}$/.test(label)) {
+      const code = {esla: 'es-419', ptbr: 'pt-BR'}[label] ||
+                   (label.length === 4 ? label.slice(0, 2) + '-' + label.slice(2).toUpperCase() : label);
+      try {
+        const named = languages && languages.of(code);
+        if (named && named !== code) return named;
+      } catch (e) {}
+    }
+    return label;
   };
   const build = all => {
     const id = new URLSearchParams(location.search).get('id');
@@ -1453,9 +1463,18 @@ class Browser:
         self.state_ver += 1
         asyncio.create_task(self._wake())
 
-    def notify_tv(self, text):
-        self.action = {"id": secrets.randbelow(1 << 30), "notice": text}
+    def tell(self, **fields):
+        """A one-shot instruction for the channel, collected with its next look at the state.
+        One not yet collected is added to, never replaced: a film sent while the TV slept
+        under its screensaver used to be lost to the subtitle update that followed it."""
+        pending = dict(self.action or {})
+        if "cues" in fields and "play" in pending and "play" not in fields:
+            pending["play"] = {**pending["play"], "cues": fields.pop("cues")}
+        self.action = {**pending, **fields, "id": secrets.randbelow(1 << 30)}
         self.bump()
+
+    def notify_tv(self, text):
+        self.tell(notice=text)
 
     def snapshot(self, take_action=False):
         tid = self.active
@@ -1711,8 +1730,7 @@ class Browser:
         elif t == "restart":
             result = await self.play_from(float(q.get("at") or 0))
             if q.get("tv") and "play" in result:
-                self.action = {"id": secrets.randbelow(1 << 30), **result}   # asked from this laptop
-                self.bump()
+                self.tell(**result)     # asked from this laptop
                 return {}
             return result
         elif t == "videoend":
@@ -1832,8 +1850,7 @@ class Browser:
                 h["subtitles"] = subtitles
                 cues = retime(subtitles[0], h["start"])
                 log.info("the page's subtitles changed: sending %d lines to the TV", len(cues))
-                self.action = {"id": secrets.randbelow(1 << 30), "cues": cues}
-                self.bump()
+                self.tell(cues=cues)
 
     async def play_from(self, at):
         """The page video on the TV again from `at` seconds: the copy began where the page
@@ -1868,14 +1885,17 @@ class Browser:
         # it's a tiny player or a clip short enough to be an advert or a preview.
         chosen = ((since_click <= 15 or (since_click <= 120 and not info.get("muted")))
                   and not (info.get("video") and area < 0.08) and not 0 < duration < 45)
-        if self.handoff or self.paused or src in self.no_handoff or not (feature or chosen):
+        if self.handoff or self.paused or not (feature or chosen):
+            return
+        # One the TV's player couldn't play before goes again only when play is pressed,
+        # never by itself, so a failure can't repeat in a loop, nor shut out a new try.
+        if src in self.no_handoff and since_click > 15:
             return
         result = await self.hand_off(session, info)
         log.info("handing the page's video to the TV: %s", result.get("play", {}).get("url") or result.get("notice"))
         if "play" not in result:
             self.no_handoff.add(info.get("src") or self.info.get(tid, {}).get("url", ""))
-        self.action = {"id": secrets.randbelow(1 << 30), **result}
-        self.bump()
+        self.tell(**result)
 
     async def video_ended(self, pos, failed):
         """The TV's player stopped: the page's video waits, paused, where the TV got to."""
@@ -1965,9 +1985,8 @@ class Browser:
         hls = m["format"] == "hls"
         # The copy starts at the keyframe at or before `start`; that's where the TV's
         # timeline begins, for subtitles and for picking up again in the page.
-        key, start = await asyncio.gather(
-            self.remuxer.start(url, headers=headers, start=start, user_agent=ua, audio=audio, hls=hls),
-            Remuxer.keyframe(url, headers, start, ua, hls=hls))
+        key = await self.remuxer.start(url, headers=headers, start=start, user_agent=ua, audio=audio, hls=hls)
+        start = await self.remuxer.begins(key, start)
         return {"url": f"{self.base_url()}/remux/{key}/index.m3u8", "format": "hls", "headers": [],
                 "title": info.get("title", ""), "page": True}, start
 
@@ -2105,8 +2124,7 @@ class Browser:
     async def show_on_tv(self, action=None):
         """Put the Browser channel on screen, optionally with something for it to do."""
         if action:
-            self.action = {"id": secrets.randbelow(1 << 30), **action}
-            self.bump()
+            self.tell(**action)
         _, active = await self.ecp("query/active-app", "GET")
         if 'id="dev"' not in active:
             await self.ecp(f"launch/dev?server={quote(self.base_url(), safe='')}")
@@ -2204,25 +2222,39 @@ class Renderer:
 
 
 class Remuxer:
-    """Repackages a stream with ffmpeg (copying, not re-encoding) into HLS with TS segments.
+    """Repackages a stream with ffmpeg into HLS with TS segments, for the TV's player.
 
     Dailymotion (and others) mux audio and video into one fragmented-MP4 stream; a Roku
     plays the picture from those but can't find the audio. In TS segments it can.
+
+    The picture is copied as it is: quick, and nothing lost. But some films are damaged
+    where the site keeps them, with stretches of the file that are only zeros. A browser's
+    player glitches over those for a moment; a copy stops dead. So when a copy stops early,
+    the rest is re-encoded from that very second, on the GPU when there is one, and the
+    decoder papers over the damage. The TV is given one playlist joining the parts, and
+    its timeline stays the film's, so subtitles keep their places. A part that stops for
+    any other reason (the network, say) is picked up the same way.
+
     One stream at a time; the previous one is stopped and its files removed.
     """
+
+    TRIES = 3           # attempts in a row that get nowhere before giving up
 
     def __init__(self):
         self.key = None
         self.proc = None
+        self.job = None
         self.dir = DATA / "remux"
+        self.parts = []                 # the parts' names, in order
+        self.done = False               # the last part reached the end
+        self.origin = None              # where in the film the copy's timeline begins
+        self.source = {}
 
     async def start(self, url, headers=(), start=0.0, user_agent=ROKU_UA, audio=None, hls=False):
         key = hashlib.sha1(f"{url} {audio} {start:.1f}".encode()).hexdigest()[:12]
         out = self.dir / key
-        alive = self.proc is not None and self.proc.returncode is None
-        if key != self.key or not (alive or (out / "index.m3u8").exists()):
-            if alive:
-                self.proc.kill()
+        if key != self.key or not ((self.job and not self.job.done()) or self.parts):
+            self._halt()
             # Keep the copy the TV is playing now, which goes on until the new one
             # replaces it on screen; anything older goes.
             for old in (self.dir.iterdir() if self.dir.is_dir() else ()):
@@ -2230,37 +2262,153 @@ class Remuxer:
                     shutil.rmtree(old, ignore_errors=True)
             shutil.rmtree(out, ignore_errors=True)
             out.mkdir(parents=True)
-            self.key = key
-            source = ["-user_agent", user_agent, "-rw_timeout", "15000000"]
-            if headers:
-                source += ["-headers", "".join(h + "\r\n" for h in headers)]
-            if start:
-                source += ["-ss", f"{start:.2f}"]
-            if hls:
-                source += HLS_INPUT         # whatever its name and type say
-            inputs = [*source, "-i", url]
-            if audio:
-                inputs += [*source, "-i", audio, "-map", "0:v:0", "-map", "1:a:0"]
-            with open(DATA / "remux.log", "ab") as errors:
-                self.proc = await asyncio.create_subprocess_exec(
-                    "ffmpeg", "-nostdin", "-loglevel", "error", *inputs,
-                    # The picture is copied as it is. The sound becomes stereo AAC, which every
-                    # Roku plays: many films carry Dolby Digital, which this one refuses.
-                    "-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k",
-                    "-f", "hls", "-hls_time", "4",
-                    "-hls_list_size", "0", "-hls_playlist_type", "event",
-                    "-hls_segment_filename", str(out / "seg%05d.ts"), str(out / "index.m3u8"),
-                    stdout=asyncio.subprocess.DEVNULL, stderr=errors,
-                    preexec_fn=die_with_parent)
+            self.key, self.parts, self.done = key, [], False
+            self.source = {"url": url, "headers": list(headers), "user_agent": user_agent,
+                           "audio": audio, "hls": hls}
+            # Where the copy really starts: the keyframe its seek lands on.
+            self.origin = asyncio.create_task(self.keyframe(url, headers, start, user_agent, hls=hls))
+            self.job = asyncio.create_task(self._run(key, out, start))
             log.info("remuxing %s from %.0f s", url[:100], start)
-        index = out / "index.m3u8"
-        for _ in range(150):
-            if index.exists() and index.read_text().count("#EXTINF") >= 2:
+        for _ in range(200):
+            ready = self.playlist(key).count("#EXTINF")
+            if ready >= 2 or (ready and self.done):
                 return key
-            if self.proc.returncode not in (None, 0):
+            if self.job.done() and not ready:
                 raise web.HTTPBadGateway(text="couldn't read that stream")
             await asyncio.sleep(0.2)
         raise web.HTTPGatewayTimeout(text="the stream took too long to start")
+
+    async def begins(self, key, fallback):
+        """Where in the film the TV's timeline for this stream begins."""
+        if key != self.key or self.origin is None:
+            return fallback
+        try:
+            return await asyncio.wait_for(asyncio.shield(self.origin), 20)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return fallback
+
+    async def _run(self, key, out, start):
+        copy, encoder, idle, at = True, ("vaapi" if os.path.exists(RENDER_NODE) else "x264"), 0, start
+        while self.key == key:
+            name = f"p{len(self.parts)}"
+            self.parts.append(name)
+            code = await self._ffmpeg(out, name, at, copy, encoder)
+            if self.key != key:
+                return                  # stopped, or replaced by another stream
+            segments, ended = self.segments(out / f"{name}.m3u8")
+            # Only a clean exit counts as the end: ffmpeg stopped by bad data still writes
+            # its playlist's end mark, which is how the TV used to finish mid-film.
+            if ended and code == 0:
+                self.done = True
+                return
+            made = sum(d for d, _ in segments)
+            if copy:
+                begun = await self.begins(key, at)  # the keyframe its seek landed on
+            else:
+                begun = at              # a re-encode starts exactly where it's asked to
+            if not segments:
+                self.parts.pop()
+            if made > 0:
+                idle = 0
+            elif not copy:
+                idle += 1
+                if encoder == "vaapi":
+                    encoder, idle = "x264", 0       # the GPU path failing: the processor instead
+                if idle >= self.TRIES:
+                    log.error("the stream stopped at %.0f s and wouldn't go on (ffmpeg %s)", at, code)
+                    self.done = True                # the TV finishes there, rather than waiting
+                    return
+                await asyncio.sleep(2)
+            log.warning("the %s stopped at %.0f s (ffmpeg %s); going on from there, re-encoded",
+                        "copy" if copy else "re-encode", begun + made, code)
+            at, copy = begun + made, False
+
+    async def _ffmpeg(self, out, name, at, copy, encoder):
+        s = self.source
+
+        def source(url):
+            args = ["-user_agent", s["user_agent"], "-rw_timeout", "15000000"]
+            if s["headers"]:
+                args += ["-headers", "".join(h + "\r\n" for h in s["headers"])]
+            if url.startswith("http") and not s["hls"]:
+                # A film is one long download; a dropped connection picks up where it was.
+                args += ["-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "5"]
+            if at:
+                args += ["-ss", f"{at:.3f}"]
+            if s["hls"]:
+                args += HLS_INPUT       # whatever its name and type say
+            return [*args, "-i", url]
+
+        pre = []
+        if copy:
+            video = ["-c:v", "copy"]
+        elif encoder == "vaapi":
+            pre = ["-vaapi_device", RENDER_NODE]
+            video = ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-rc_mode", "QVBR",
+                     "-global_quality", "22", "-b:v", "6M", "-maxrate", "10M"]
+        else:
+            video = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+        if not copy:
+            # A keyframe every 4 s, so the segments are 4 s like the copy's.
+            video += ["-g", "96", "-force_key_frames", "expr:gte(t,n_forced*4)"]
+        inputs = source(s["url"])
+        if s["audio"]:
+            inputs += [*source(s["audio"]), "-map", "0:v:0", "-map", "1:a:0"]
+        with open(DATA / "remux.log", "ab") as errors:
+            errors.write(f"--- {time.strftime('%F %T')} {name} from {at:.1f} s, "
+                         f"{'copy' if copy else encoder}\n".encode())
+            errors.flush()
+            self.proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-max_error_rate", "1", *pre, *inputs,
+                # The sound becomes stereo AAC, which every Roku plays: many films carry
+                # Dolby Digital, which this one refuses.
+                "-sn", "-dn", *video, "-c:a", "aac", "-ac", "2", "-b:a", "192k",
+                "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event",
+                "-hls_segment_filename", str(out / f"{name}_%05d.ts"), str(out / f"{name}.m3u8"),
+                stdout=asyncio.subprocess.DEVNULL, stderr=errors, preexec_fn=die_with_parent)
+        return await self.proc.wait()
+
+    @staticmethod
+    def segments(path):
+        """A part's finished segments as (seconds, file name), and whether it reached the end."""
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            return [], False
+        out, dur = [], None
+        for line in lines:
+            line = line.strip()
+            if line.startswith("#EXTINF:"):
+                try:
+                    dur = float(line[8:].split(",")[0])
+                except ValueError:
+                    dur = None
+            elif line and not line.startswith("#") and dur is not None:
+                out.append((dur, line))
+                dur = None
+        return out, "#EXT-X-ENDLIST" in lines
+
+    def playlist(self, key):
+        """The playlist the TV plays: every part's segments in order, with a break marked
+        between parts (the picture's encoding changes there)."""
+        if key != self.key:
+            return ""
+        body, target = [], 4
+        for name in list(self.parts):
+            segments, _ = self.segments(self.dir / key / f"{name}.m3u8")
+            if not segments:
+                continue
+            if body:
+                body.append("#EXT-X-DISCONTINUITY")
+            for dur, file in segments:
+                body += [f"#EXTINF:{dur:.6f},", file]
+                target = max(target, int(dur + 0.999))
+        if not body:
+            return ""
+        head = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{target}",
+                "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:EVENT"]
+        tail = ["#EXT-X-ENDLIST"] if self.done else []
+        return "\n".join(head + body + tail) + "\n"
 
     @staticmethod
     async def keyframe(url, headers=(), start=0.0, user_agent=ROKU_UA, hls=False):
@@ -2282,13 +2430,19 @@ class Remuxer:
         except (IndexError, ValueError):
             return start
 
-    def stop(self, clean=False):
+    def _halt(self):
+        for task in (self.job, self.origin):
+            if task is not None and not task.done():
+                task.cancel()
         if self.proc is not None and self.proc.returncode is None:
             self.proc.kill()
+
+    def stop(self, clean=False):
+        self._halt()
         if clean:
             # A whole film can be gigabytes; it isn't kept once the TV is done with it.
             shutil.rmtree(self.dir, ignore_errors=True)
-            self.key = None
+            self.key, self.parts = None, []
 
 
 async def command_output(*args, env=None, timeout=10):
@@ -2872,11 +3026,16 @@ def make_app(b):
 
     async def remux_file(req):
         key, name = req.match_info["key"], req.match_info["name"]
+        if name == "index.m3u8":
+            text = remuxer.playlist(key)
+            if not text:
+                raise web.HTTPNotFound()
+            return web.Response(text=text, headers={"Content-Type": "application/vnd.apple.mpegurl",
+                                                    "Cache-Control": "no-store"})
         path = remuxer.dir / key / name
-        if key != remuxer.key or "/" in name or not path.is_file():
+        if key != remuxer.key or "/" in name or not name.endswith(".ts") or not path.is_file():
             raise web.HTTPNotFound()
-        kind = "application/vnd.apple.mpegurl" if name.endswith(".m3u8") else "video/mp2t"
-        return web.FileResponse(path, headers={"Content-Type": kind, "Cache-Control": "no-store"})
+        return web.FileResponse(path, headers={"Content-Type": "video/mp2t", "Cache-Control": "no-store"})
 
     async def file(req):
         p = b.files.get(req.match_info["token"])
