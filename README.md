@@ -231,6 +231,17 @@ when the copy stops early the laptop carries on from that very second by re-enco
 through, and the subtitles stay in time. A dropped connection is picked up the same way. If the
 TV's player does give up on a video, pressing play in the page always tries again.
 
+Some players hide their stream: its pieces are named as web pages or pictures, and some really
+begin with a picture, with the video after it. The laptop fetches those pieces itself and passes
+on only the video.
+
+The subtitles a page loads are often timed for another copy of the film: half a minute late,
+say, because that copy had more before the first scene. Once the laptop has the first few
+minutes, it compares where people speak (the loudness of the voice range of the sound) with
+the timing of the lines. If they are clearly somewhere else, it moves them; the TV gets the new
+timing about twenty seconds in. Checks half an hour and an hour in catch a file that slowly
+drifts. Lines that are only the subtitle site's own adverts are left out.
+
 **Dubs.** Some film sites (the current 123Movies copies, MovieBox and others built on the same
 catalogue) keep each dubbed version of a film as a separate film, and their web pages give no
 way to reach it. The browser adds an *Audio* row under such a player, listing the original and

@@ -13,6 +13,7 @@ import ctypes
 import hashlib
 import html
 import io
+import math
 import json
 import logging
 import mimetypes
@@ -22,8 +23,10 @@ import secrets
 import shutil
 import signal
 import socket
+import sys
 import sqlite3
 import time
+from array import array
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
@@ -144,11 +147,20 @@ MEDIA_JS = r"""(() => {
   };
 })()"""
 
+# The video now playing, also when the player sits in a frame of the same site inside the
+# one its events came from (such frames share that frame's session; the script runs in the
+# outer one). Frames of other sites can't be looked into and are skipped.
+PLAYING_JS = r"""(function find(w) {
+  try { if (w.__rokuBrowserPlaying) return w.__rokuBrowserPlaying; } catch (e) { return null; }
+  for (let i = 0; i < w.frames.length; i++) { const v = find(w.frames[i]); if (v) return v; }
+  return null;
+})(window)"""
+
 # The subtitles on the video now playing: the lines of its showing (or, for players that
 # draw subtitles themselves, hidden) text track, leaving out tracks of data such as ad
 # markers. null when there are none.
 SUBTITLES_JS = r"""(() => {
-  const v = window.__rokuBrowserPlaying;
+  const v = """ + PLAYING_JS + r""";
   if (!v) return null;
   const looksLikeText = t => {
     const c = t.cues && t.cues[Math.floor(t.cues.length / 2)];
@@ -329,6 +341,97 @@ def pictures(cues):
     return images > len(cues) / 2
 
 
+# Lines that subtitle sites add to the film's own: their name and address, "subtitles by".
+ADVERT = re.compile(r"opensubtitles|osdb\.link|subscene|addic7ed|podnapisi|\byts\.|\byify\b|"
+                    r"subtitles? (?:by|downloaded|ripped|synced|provided|edited)|\bsync(?:ed)? (?:and|&) correct|"
+                    r"advertise your product|become vip member|watch (?:online|free) movies|"
+                    r"\bwww\.[a-z0-9-]+\.[a-z]{2,}|https?://", re.I)
+
+
+def shifted(cues, points):
+    """Cues moved to where they are spoken, by `points`: (film time, seconds to move) as
+    measured against the sound. With two, the move follows the line through them (a file
+    made for a copy that runs at another speed drifts as the film goes on)."""
+    if not points:
+        return cues
+    (t1, o1), (t2, o2) = points[0], points[-1]
+    move = (lambda t: o1) if t2 == t1 else (lambda t: o1 + (o2 - o1) * (t - t1) / (t2 - t1))
+    return [(start + move(start), end + move(start), text) for start, end, text in cues]
+
+
+def sync_fit(points):
+    """From measured (film time, move) points: how to move the subtitles. One move for all
+    while they agree (within 0.6 s); a drift only when three or more lie on one line, since
+    a single odd measure is likelier than a film running at another speed. Nothing when the
+    move is too small to matter."""
+    moves = sorted(m for _, m in points)
+    if moves[-1] - moves[0] > 0.6 and len(points) >= 3:
+        n = len(points)
+        mt, mm = sum(t for t, _ in points) / n, sum(m for _, m in points) / n
+        slope = sum((t - mt) * (m - mm) for t, m in points) / sum((t - mt) ** 2 for t, _ in points)
+        if all(abs(mm + slope * (t - mt) - m) <= 0.4 for t, m in points):
+            first, last = points[0][0], points[-1][0]
+            return [(first, round(mm + slope * (first - mt), 2)), (last, round(mm + slope * (last - mt), 2))]
+    move = moves[len(moves) // 2] if moves[-1] - moves[0] <= 0.6 or len(points) >= 3 else points[0][1]
+    return [(points[0][0], move)] if abs(move) >= 0.5 else []
+
+
+def speech_energy(raw, rate=8000, step=0.05):
+    """From mono 16-bit sound (voice band only): per `step` seconds, how far its loudness
+    stands above the 6 s around it. Speech comes and goes; music and noise mostly carry on."""
+    a = array("h")
+    a.frombytes(raw[: len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        a.byteswap()
+    n = int(rate * step)
+    e = [math.log10(1e-3 + sum(x * x for x in a[i:i + n]) / n) for i in range(0, len(a) - n + 1, n)]
+    k, pre = int(3 / step), [0.0]
+    for v in e:
+        pre.append(pre[-1] + v)
+    out = []
+    for i, v in enumerate(e):
+        lo, hi = max(0, i - k), min(len(e), i + k)
+        out.append(v - (pre[hi] - pre[lo]) / (hi - lo))
+    return out
+
+
+def subtitle_shift(energy, spans, step=0.05, reach=90.0):
+    """How far subtitle `spans` ((start, end), on the same clock as `energy`) should move to
+    sit on the speech: the move, its correlation, and the best correlation more than 2 s
+    away from it (a clear answer stands well above that). Each try costs only a sum per
+    line, from running totals."""
+    n = len(energy)
+    if n < 200:
+        return None
+    pre = [0.0]
+    for v in energy:
+        pre.append(pre[-1] + v)
+    mean = pre[-1] / n
+    sx = math.sqrt(sum((v - mean) ** 2 for v in energy))
+    merged = []
+    for a, b in sorted((a, b) for a, b in spans if b > -reach and a < n * step + reach):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    if not merged or not sx:
+        return None
+    scores, tries = [], int(reach / step)
+    for j in range(-tries, tries + 1):
+        d, total, k = j * step, 0.0, 0
+        for a, b in merged:
+            lo = min(n, max(0, round((a + d) / step)))
+            hi = min(n, max(0, round((b + d) / step)))
+            if hi > lo:
+                total += pre[hi] - pre[lo]
+                k += hi - lo
+        r = (total - k * mean) / (sx * math.sqrt(k - k * k / n)) if 0 < k < n else 0.0
+        scores.append((r, round(d, 2)))
+    r, d = max(scores)
+    runner_up = max((x for x, y in scores if abs(y - d) > 2), default=0.0)
+    return d, r, runner_up
+
+
 def retime(cues, offset):
     """Cues for a copy of the video that starts `offset` seconds into it, as plain text
     lines (markup such as <i> and {\\an8} taken out, and line breaks written as <br> or
@@ -340,7 +443,7 @@ def retime(cues, offset):
         text = re.sub(r"<br\s*/?>|\\[Nn]", "\n", text, flags=re.I)
         text = html.unescape(re.sub(r"<[^>]*>|\{[^}]*\}", "", text))
         text = "\n".join(line.strip() for line in text.split("\n") if line.strip())
-        if (start, end, text) in seen:
+        if (start, end, text) in seen or ADVERT.search(text):
             continue
         seen.add((start, end, text))
         if end > offset and text:
@@ -922,6 +1025,38 @@ def with_query(text, url):
     return "\n".join(out) + "\n"
 
 
+MEDIA_PARTS = {".ts", ".m2t", ".m2ts", ".mts", ".mpegts", ".mpg", ".mpeg", ".m4s", ".mp4", ".m4v", ".m4a",
+               ".mov", ".cmfv", ".cmfa", ".fmp4", ".aac", ".ac3", ".ec3", ".eac3", ".mp3", ".vtt", ".webvtt"}
+
+
+def disguised(uri):
+    """A playlist part not named as media (page-3.html, 1YpVj….jpg): players that hide
+    their stream dress the parts up as something else, sometimes a real picture with the
+    video after it. ffmpeg refuses those names and can't see past a picture."""
+    return Path(urlparse(uri).path).suffix.lower() not in MEDIA_PARTS
+
+
+def media_start(data, final=False):
+    """Where the video starts in a part that may come after a disguise: the first MPEG-TS
+    packet (0x47 every 188 bytes, 8 packets running) or fragmented-MP4 box. None while
+    more data is needed to tell; at the end (`final`), 0 if nothing was found."""
+    if data[:1] == b"\x47" and all(data[k * 188:k * 188 + 1] in (b"\x47", b"") for k in range(8)):
+        return 0
+    at = data.find(b"\x47")
+    while at != -1:
+        run = [data[at + k * 188:at + k * 188 + 1] for k in range(8)]
+        if all(x == b"\x47" for x in run):
+            return at
+        if b"" in run and all(x in (b"\x47", b"") for x in run) and not final:
+            return None             # might be the start; wait for more
+        at = data.find(b"\x47", at + 1)
+    for box in (b"ftyp", b"styp", b"moof"):
+        at = data.find(box)
+        if at >= 4 and 8 <= int.from_bytes(data[at - 4:at], "big") < 1 << 26:
+            return at - 4
+    return 0 if final else None
+
+
 def format_for(path_or_url):
     return EXT_FORMAT.get(Path(urlparse(str(path_or_url)).path).suffix.lower())
 
@@ -952,13 +1087,14 @@ class Browser:
         self.listeners = {}             # session -> callback(method, params), for those tabs
         self.request_headers = {}       # (session, request id) -> headers that matter for replaying it
         self.maybe_lists = {}           # (session, request id) -> (target, url): text that may be a playlist
-        self.relays = {}                # name -> playlist text this laptop serves to ffmpeg (see _relay)
+        self.relays = {}                # name -> playlist, parts and headers this laptop serves to ffmpeg (see _relay)
         self.last_click = 0.0           # videos only go to the TV's player when the user started them
         self.handoff = None             # the page video now playing in the TV's player
         self.declined = set()           # page videos the viewer came back from (Back)
         self.handing = asyncio.Lock()   # pages often announce "playing" twice at once
         self.playing = None             # (target, session, details) of the media last started
         self.no_handoff = set()         # streams the TV's player couldn't play
+        self.synced = {}                # (stream, subtitles) -> how to move them onto the speech
         self.loading = set()
         self.frame_no = 0
         self.coder = FrameCoder()
@@ -1809,7 +1945,7 @@ class Browser:
             if "play" in result and session:
                 try:
                     await self.call("Runtime.evaluate", {
-                        "expression": "window.__rokuBrowserPlaying && window.__rokuBrowserPlaying.pause()"}, session)
+                        "expression": f"(v => v && v.pause())({PLAYING_JS})"}, session)
                 except CDPError:
                     pass
             return result
@@ -1825,14 +1961,122 @@ class Browser:
         except web.HTTPException:
             self.no_handoff.add(stream["url"])
             return {"notice": "The TV's player couldn't open this video"}
-        if subtitles:
-            item["cues"] = retime(subtitles[0], start)
-        log.info("the TV plays it from %.0f s, with %d subtitle lines", start, len(item.get("cues", [])))
-        self.handoff = {"url": stream["url"], "session": session, "start": start,
+        self.handoff = {"url": stream["url"], "session": session, "start": start, "key": self.remuxer.key,
                         "stream": stream, "subtitles": subtitles, "at": time.monotonic()}
+        if subtitles:
+            item["cues"] = self._cues(self.handoff)
+        log.info("the TV plays it from %.0f s, with %d subtitle lines", start, len(item.get("cues", [])))
         if session:
             asyncio.create_task(self._settle_subtitles(self.handoff))
+        asyncio.create_task(self._align_subtitles(self.handoff))
         return {"play": item}
+
+    def _sync_key(self, h):
+        cues = h["subtitles"][0]
+        if not cues:
+            return ""
+        return hashlib.sha1(f"{urlparse(h['url'])._replace(query='').geturl()} {len(cues)} "
+                            f"{cues[0][0]} {cues[-1][1]}".encode()).hexdigest()[:16]
+
+    def _cues(self, h):
+        """The hand-off's subtitles for the TV: moved onto the speech if they've been
+        measured against it, and timed from where its copy begins."""
+        return retime(shifted(h["subtitles"][0], self.synced.get(self._sync_key(h))), h["start"])
+
+    async def _align_subtitles(self, h):
+        """The subtitles a page fetches are often timed for another copy of the film: half a
+        minute late, say, because that copy had more before the first scene, or drifting
+        because it ran at another speed. Once this laptop has the first minutes of the copy,
+        the lines are laid over where people speak (voice-band loudness, matched against the
+        lines' timing), and moved if they are clearly elsewhere; later on in the film, a
+        second measure catches drift. A pick the evidence doesn't clearly back is left alone."""
+        measured = set()
+        while self.handoff is h:
+            if not h["subtitles"] or self._sync_key(h) in self.synced or self._sync_key(h) in measured:
+                if time.monotonic() - h["at"] > 30:
+                    return              # the page's choice of subtitles has settled
+                await asyncio.sleep(2)
+                continue
+            subs, sync = h["subtitles"], self._sync_key(h)
+            measured.add(sync)
+            points = []
+            for window in ((0, 420), (1800, 2220), (3600, 4020)):
+                found = await self._speech_shift(h, subs[0], *window)
+                if self.handoff is not h or h["subtitles"] is not subs:
+                    break
+                if found is None:
+                    if not points:
+                        break           # not clear at the start: the lines stay as they are
+                    continue
+                points.append(found)
+                fit, now = sync_fit(points), self.synced.get(sync)
+                if now is not None and len(fit) == len(now) and all(
+                        abs(a[1] - b[1]) < 0.3 for a, b in zip(fit, now)):
+                    continue            # the same within a fraction of a second: no need to resend
+                self.synced[sync] = fit
+                while len(self.synced) > 50:
+                    self.synced.pop(next(iter(self.synced)))
+                self.tell(cues=self._cues(h))
+                if len(fit) > 1:
+                    log.info("the subtitles drift: %+.1f s at %.0f min, %+.1f s at %.0f min; following that",
+                             fit[0][1], fit[0][0] / 60, fit[1][1], fit[1][0] / 60)
+                elif fit:
+                    log.info("moved the subtitles %.1f s %s, onto the speech", abs(fit[0][1]),
+                             "earlier" if fit[0][1] < 0 else "later")
+                else:
+                    log.info("the subtitles are in time with the speech after all; put back")
+
+    async def _speech_shift(self, h, cues, start, end):
+        """Where (film time) and by how much the lines between `start` and `end` seconds of
+        the TV's copy should move, or None if the copy doesn't get there or it isn't clear."""
+        key, run = h["key"], None
+        while self.handoff is h and key == self.remuxer.key:
+            runs = self.remuxer.timeline(key)
+            run = next((r for r in runs if r[0][0] <= start < r[-1][0] + r[-1][1]), None)
+            covered = run[-1][0] + run[-1][1] if run else 0
+            # Enough of it, from one part (a part that's finished won't grow).
+            if run and (covered >= end or self.remuxer.done or run is not runs[-1]) and covered - start >= 150:
+                break
+            if self.remuxer.done and not run:
+                return None
+            await asyncio.sleep(3)
+        else:
+            return None
+        files = [(at, path) for at, dur, path in run if at + dur > start and at < end]
+        # The TV's clock follows the picture; a copy's sound can begin a little after it
+        # (the picture has to start at a keyframe before the asked-for moment, the sound
+        # starts at it). So the sound's first moment is placed by the timestamps.
+        async def first(path, kind):
+            out = await command_output("ffprobe", "-v", "error", "-select_streams", f"{kind}:0", "-read_intervals",
+                                       "%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path))
+            m = re.match(r"\s*(-?\d+(?:\.\d+)?)", out)
+            return float(m.group(1)) if m else None
+        picture, sound = await first(run[0][2], "v"), await first(files[0][1], "a")
+        if picture is None or sound is None:
+            return None
+        origin = run[0][0] + sound - picture
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-i", "concat:" + "|".join(str(p) for _, p in files),
+                "-vn", "-af", "pan=mono|c0=0.5*c0+0.5*c1,highpass=f=250,lowpass=f=3400,aresample=8000:async=1",
+                "-f", "s16le", "-", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                preexec_fn=die_with_parent)
+            raw, _ = await proc.communicate()
+        except OSError:
+            return None
+        energy = await asyncio.to_thread(speech_energy, raw)
+        length = len(energy) * 0.05
+        spans = [(s - h["start"] - origin, e - h["start"] - origin) for s, e, text in cues
+                 if e - s < 20 and not ADVERT.search(text)]
+        lines = sum(1 for a, _ in spans if 0 <= a < length)
+        found = await asyncio.to_thread(subtitle_shift, energy, spans) if lines >= 20 else None
+        if not found:
+            return None
+        move, r, runner_up = found
+        sure = r >= 0.15 and r >= 2 * max(runner_up, 0.04)
+        log.info("subtitles against the speech, %.0f–%.0f s: best %+.2f s (r=%.2f, next %.2f, %d lines)%s",
+                 origin, origin + length, move, r, runner_up, lines, "" if sure else ": not clear, left alone")
+        return (h["start"] + origin + length / 2, move) if sure else None
 
     async def _settle_subtitles(self, h):
         """Players often load subtitles just after the video starts, which is when it goes
@@ -1848,7 +2092,7 @@ class Browser:
             if subtitles and len(subtitles[0]) != sent:
                 sent = len(subtitles[0])
                 h["subtitles"] = subtitles
-                cues = retime(subtitles[0], h["start"])
+                cues = self._cues(h)
                 log.info("the page's subtitles changed: sending %d lines to the TV", len(cues))
                 self.tell(cues=cues)
 
@@ -1896,6 +2140,8 @@ class Browser:
         if "play" not in result:
             self.no_handoff.add(info.get("src") or self.info.get(tid, {}).get("url", ""))
         self.tell(**result)
+        if "play" in result:
+            await self.reclaim_tv()
 
     async def video_ended(self, pos, failed):
         """The TV's player stopped: the page's video waits, paused, where the TV got to."""
@@ -1910,7 +2156,7 @@ class Browser:
             self.declined.add(self.playing[2]["src"])
         if h["session"]:
             js = (f"(v => {{ if (v) {{ v.currentTime = {h['start'] + pos:.2f}; v.pause(); }} }})"
-                  "(window.__rokuBrowserPlaying)")
+                  f"({PLAYING_JS})")
             try:
                 await self.call("Runtime.evaluate", {"expression": js}, h["session"])
             except CDPError:
@@ -1991,29 +2237,41 @@ class Browser:
                 "title": info.get("title", ""), "page": True}, start
 
     async def _relay(self, url, headers, ua):
-        """A playlist whose parts need its own ?token=… (the page's player adds it to each
-        request; ffmpeg won't): fetched here, the token written in, and served to ffmpeg from
-        this laptop. Over HTTP, not as a file, so ffmpeg still sends the page's headers when
-        it fetches the parts. Anything else is left to ffmpeg as it is."""
-        if not urlparse(url).query:
+        """A VOD playlist ffmpeg can't read as it is, served to it from this laptop instead:
+        - parts that need the playlist's own ?token=… (the page's player adds it to each
+          request; ffmpeg won't) get it written in;
+        - parts disguised as something else (pictures, pages, scripts: a real JPEG with the
+          video after it) are fetched through this laptop, which drops whatever comes before
+          the video (see relay_part).
+        Over HTTP, not as a file, so ffmpeg still sends the page's headers when it fetches
+        the parts. Anything else, and every live list, is left to ffmpeg as it is."""
+        if urlparse(url).scheme not in ("http", "https"):
             return url
+        sent = {"User-Agent": ua or "Mozilla/5.0", **dict(h.split(": ", 1) for h in headers)}
         try:
-            async with self.http.get(url, headers={"User-Agent": ua or "Mozilla/5.0",
-                                                   **dict(h.split(": ", 1) for h in headers)},
-                                     timeout=aiohttp.ClientTimeout(total=15)) as r:
+            async with self.http.get(url, headers=sent, timeout=aiohttp.ClientTimeout(total=15)) as r:
                 text = await r.text(errors="replace") if r.status == 200 else ""
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             return url
         if not text.lstrip("\ufeff \r\n").startswith("#EXTM3U") or "#EXT-X-ENDLIST" not in text:
             return url                  # a live list keeps changing; ffmpeg must read it itself
         rewritten = with_query(text, url)
-        if rewritten == text:
-            return url
         name = hashlib.sha1(url.encode()).hexdigest()[:16]
-        self.relays[name] = rewritten
-        while len(self.relays) > 6:
+        parts, lines = [], []
+        for line in rewritten.splitlines():
+            if line and not line.startswith("#") and disguised(line):
+                lines.append(f"{self.own_url()}relay/{name}/{len(parts)}.ts")
+                parts.append(line)
+            else:
+                lines.append(line)
+        if not parts and (rewritten == text or not urlparse(url).query):
+            return url
+        self.relays[name] = {"text": "\n".join(lines) + "\n", "parts": parts, "headers": sent}
+        while len(self.relays) > 8:
             self.relays.pop(next(iter(self.relays)))
-        log.info("playlist parts need its token; relaying %s", url[:100])
+        log.info("relaying %s (%s)", url[:100],
+                 f"{len(parts)} parts disguised as {Path(urlparse(parts[0]).path).suffix or 'nothing'}"
+                 if parts else "parts need its token")
         return f"{self.own_url()}relay/{name}.m3u8"
 
     async def _subtitles(self, tid, session):
@@ -2128,6 +2386,21 @@ class Browser:
         _, active = await self.ecp("query/active-app", "GET")
         if 'id="dev"' not in active:
             await self.ecp(f"launch/dev?server={quote(self.base_url(), safe='')}")
+        else:
+            await self.reclaim_tv(active)
+
+    async def reclaim_tv(self, active=None):
+        """The Browser channel drops into Lite mode a few seconds after it loses this laptop
+        (while this service restarts, say) and stays there, where nothing from the laptop
+        reaches it: a film sent then never plays. When the channel is on screen, it's
+        brought back to the full browser (which it already is, if nothing happened)."""
+        try:
+            if active is None:
+                _, active = await self.ecp("query/active-app", "GET")
+            if 'id="dev"' in active:
+                await self.ecp(f"input?mode=full&server={quote(self.base_url(), safe='')}")
+        except (aiohttp.ClientError, asyncio.TimeoutError, web.HTTPException):
+            pass
 
     async def mirror_on_tv(self, on):
         """Has the Browser channel play (or stop) the mirror's video; it asks for the stream itself."""
@@ -2388,6 +2661,21 @@ class Remuxer:
                 dur = None
         return out, "#EXT-X-ENDLIST" in lines
 
+    def timeline(self, key):
+        """The TV's timeline for this stream so far, by part: (seconds in, length, file)."""
+        if key != self.key:
+            return []
+        at, runs = 0.0, []
+        for name in list(self.parts):
+            segments, _ = self.segments(self.dir / key / f"{name}.m3u8")
+            run = []
+            for dur, file in segments:
+                run.append((at, dur, self.dir / key / file))
+                at += dur
+            if run:
+                runs.append(run)
+        return runs
+
     def playlist(self, key):
         """The playlist the TV plays: every part's segments in order, with a break marked
         between parts (the picture's encoding changes there)."""
@@ -2425,10 +2713,9 @@ class Remuxer:
         args += ["-read_intervals", f"{start:.2f}%+#1", "-select_streams", "v:0", "-skip_frame", "nokey",
                  "-show_entries", "frame=pts_time", "-of", "csv=p=0", url]
         out = await command_output(*args, timeout=15)
-        try:
-            return float(out.split()[0])
-        except (IndexError, ValueError):
-            return start
+        # Just the number: for some streams ffprobe follows it with a comma ("950.950000,").
+        m = re.match(r"\s*(-?\d+(?:\.\d+)?)", out)
+        return float(m.group(1)) if m else start
 
     def _halt(self):
         for task in (self.job, self.origin):
@@ -2905,10 +3192,66 @@ def make_app(b):
         return json.dumps(value, ensure_ascii=False).replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
     async def relay(req):
-        text = b.relays.get(req.match_info["name"])
-        if text is None or req.remote not in ("127.0.0.1", "::1"):
+        entry = b.relays.get(req.match_info["name"])
+        if entry is None or req.remote not in ("127.0.0.1", "::1"):
             raise web.HTTPNotFound()
-        return web.Response(text=text, content_type="application/vnd.apple.mpegurl")
+        return web.Response(text=entry["text"], content_type="application/vnd.apple.mpegurl")
+
+    async def relay_part(req):
+        """One disguised part, fetched as the page would and sent on from where the video
+        starts. A connection that drops is tried again, picking up mid-part where the site
+        allows it, before ffmpeg hears of it."""
+        entry = b.relays.get(req.match_info["name"])
+        if entry is None or req.remote not in ("127.0.0.1", "::1"):
+            raise web.HTTPNotFound()
+        try:
+            url = entry["parts"][int(req.match_info["n"])]
+        except (ValueError, IndexError):
+            raise web.HTTPNotFound()
+        out, read = None, 0             # bytes of the site's reply taken so far
+        for attempt in range(4):
+            if attempt:
+                await asyncio.sleep(attempt)
+            headers = dict(entry["headers"], **({"Range": f"bytes={read}-"} if out else {}))
+            try:
+                async with b.http.get(url, headers=headers, timeout=aiohttp.ClientTimeout(
+                        total=None, sock_connect=15, sock_read=30)) as r:
+                    if r.status >= 500 or r.status == 429:
+                        continue
+                    if out and (r.status != 206 or "Content-Encoding" in r.headers):
+                        break           # can't pick up mid-part: ffmpeg gets it cut short
+                    if not out and r.status != 200:
+                        log.warning("a part of the relayed stream was refused (HTTP %s): %s", r.status, url[:100])
+                        raise web.HTTPBadGateway()
+                    if not out:
+                        head, at = b"", None
+                        async for chunk in r.content.iter_chunked(1 << 16):
+                            head += chunk
+                            at = media_start(head)
+                            if at is not None or len(head) >= 2 << 20:
+                                break
+                        else:
+                            at = media_start(head, final=True)
+                        at = at or 0    # nothing recognised: sent on as it came
+                        out = web.StreamResponse(headers={"Content-Type": "video/mp2t", "Cache-Control": "no-store"})
+                        if r.content_length is not None and "Content-Encoding" not in r.headers:
+                            out.content_length = r.content_length - at
+                        await out.prepare(req)
+                        read = len(head)
+                        await out.write(head[at:])
+                    async for chunk in r.content.iter_chunked(1 << 16):
+                        read += len(chunk)
+                        await out.write(chunk)
+                    await out.write_eof()
+                    return out
+            except ConnectionResetError:
+                if out is not None:
+                    return out          # ffmpeg hung up: it has what it wanted, or moved on
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                log.info("a part of the relayed stream broke off (%s); trying again", e.__class__.__name__)
+        if out is None:
+            raise web.HTTPBadGateway()
+        return out
 
     async def history(req):
         if req.remote not in ("127.0.0.1", "::1"):
@@ -3154,7 +3497,7 @@ def make_app(b):
     app.add_routes([
         web.get("/hello", hello), web.get("/start", start),
         web.get("/history", history), web.post("/history/clear", history_clear),
-        web.get("/relay/{name}.m3u8", relay), web.get("/poll", poll), web.get(r"/frame/{n}.jpg", frame),
+        web.get("/relay/{name}.m3u8", relay), web.get(r"/relay/{name}/{n:\d+}.ts", relay_part), web.get("/poll", poll), web.get(r"/frame/{n}.jpg", frame),
         web.get(r"/patch/{n}.jpg", patch),
         web.get("/input", input_), web.get("/state", state), web.post("/open", open_),
         web.post("/type", type_), web.post("/cast", cast), web.get("/file/{token}/{name}", file),
@@ -3201,6 +3544,13 @@ async def main():
     await Mirror.drop_leftovers()
     dog = asyncio.create_task(watchdog(b))
     log.info("listening on :%d (discovery :%d)", cfg["port"], cfg["discovery_port"])
+
+    async def reclaim():
+        # The channel may have dropped into Lite mode while this service was away.
+        for wait in (2, 8):
+            await asyncio.sleep(wait)
+            await b.reclaim_tv()
+    asyncio.create_task(reclaim())
     done = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, done.set)
